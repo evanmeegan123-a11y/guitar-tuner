@@ -75,7 +75,7 @@ input[type=range]{width:100%;height:32px;accent-color:var(--sky)}
     <div class="tunings" id="tunings" role="group" aria-label="Tuning"></div>
     <h2><span id="tname">Standard</span> · tap a string to hear it</h2>
     <div class="strings" id="strings"></div>
-    <p class="hint">The highlighted string is the one the tuner thinks you’re playing. If your browser blocks the microphone here, use the reference tones and tune by ear.</p>
+    <p class="hint">The highlighted string is the one the tuner thinks you’re playing. Unplugged electric? Turn sensitivity up and hold the bottom of the phone against the guitar’s body.</p>
   </section>
 </main>
 
@@ -149,21 +149,42 @@ const drawThr=()=>{$('thr').style.left=pct(gate())+'%';};
 sens.addEventListener('input',()=>{drawThr();try{localStorage.setItem('tunerSens',sens.value);}catch(e){}});
 drawThr();
 
-let level=0;
+let level=0, dbuf=null, floor=0;
 function detect(buf,rate){
-  const n=buf.length; let e=0;
-  for(let i=0;i<n;i++) e+=buf[i]*buf[i];
-  level=Math.sqrt(e/n);
-  if(level<gate()) return -1;
-  // YIN pitch detection: accurate to well under a cent
-  const maxL=Math.min(Math.floor(n/2),Math.ceil(rate/60)), W=n-maxL, minL=Math.floor(rate/1400);
-  const d=new Float32Array(maxL+2); d[0]=1; let run=0;
-  for(let L=1;L<=maxL+1;L++){let s=0;for(let j=0;j<W;j++){const v=buf[j]-buf[j+L];s+=v*v;} run+=s; d[L]=run?s*L/run:1;}
-  let p=-1;
-  for(let L=Math.max(2,minL);L<maxL;L++) if(d[L]<0.15){while(L+1<maxL&&d[L+1]<d[L]) L++; p=L; break;}
-  if(p<0){let mn=1;for(let L=Math.max(2,minL);L<maxL;L++) if(d[L]<mn){mn=d[L];p=L;} if(mn>0.4) return -1;}
-  const x1=d[p-1],x2=d[p],x3=d[p+1], A=(x1+x3-2*x2)/2, B=(x3-x1)/2;
+  // halve the sample rate (input is already low-passed) to keep it fast on phones
+  const n=buf.length>>1; if(!dbuf||dbuf.length!==n) dbuf=new Float32Array(n);
+  let e=0; for(let i=0;i<n;i++){const v=(buf[2*i]+buf[2*i+1])*0.5; dbuf[i]=v; e+=v*v;}
+  rate/=2; level=Math.sqrt(e/n);
+  // track the room's background level; a note must stand clear of it
+  floor=floor?Math.min(level,floor*1.003):level;
+  if(level<gate()||level<floor*1.3) return -1;
+  // McLeod pitch method: robust for faint, noisy notes like an unplugged electric
+  const maxL=Math.min(n>>1,Math.ceil(rate/60)), W=n-maxL, minL=Math.floor(rate/1000);
+  const r=new Float32Array(maxL+2);
+  for(let L=0;L<=maxL+1;L++){let s=0,m=0;for(let j=0;j<W;j++){const a=dbuf[j],b=dbuf[j+L];s+=a*b;m+=a*a+b*b;} r[L]=m?2*s/m:0;}
+  const pk=[]; let L=1; while(L<maxL&&r[L]>0) L++;
+  while(L<maxL){while(L<maxL&&r[L]<=0) L++; let b=-1,bi=-1; while(L<maxL&&r[L]>0){if(r[L]>b){b=r[L];bi=L;} L++;} if(bi>=minL) pk.push([bi,b]);}
+  if(!pk.length) return -1;
+  let mx=0; for(const q of pk) if(q[1]>mx) mx=q[1];
+  clarity=mx;
+  if(mx<0.5) return -1;
+  const p=pk.find(q=>q[1]>=0.85*mx)[0];
+  const x1=r[p-1],x2=r[p],x3=r[p+1], A=(x1+x3-2*x2)/2, B=(x3-x1)/2;
   return rate/(A?p-B/(2*A):p);
+}
+// steady the reading: median of recent detections, reset when a new string starts
+// stray readings are ignored; a new pitch takes over only after 3 agreeing frames
+let hist=[], pend=[], clarity=0;
+const med=a=>{const s=[...a].sort((x,y)=>x-y);return s[s.length>>1];};
+function steady(hz){
+  if(hist.length&&Math.abs(hz/med(hist)-1)>0.03){
+    if(pend.length&&Math.abs(hz/med(pend)-1)>0.03) pend=[];
+    pend.push(hz);
+    if(pend.length<3) return med(hist);
+    hist=pend; pend=[]; return med(hist);
+  }
+  pend=[]; hist.push(hz); if(hist.length>9) hist.shift();
+  return med(hist);
 }
 
 let stream=null, raf=0, smooth=null, lastHeard=0;
@@ -192,7 +213,10 @@ async function start(){
     const c=getCtx(); await c.resume();
     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     const src=c.createMediaStreamSource(stream), an=c.createAnalyser();
-    an.fftSize=2048; src.connect(an);
+    // band-pass to the guitar's range to strip rumble and hiss before detection
+    const hp=c.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=50;
+    const lp=c.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=1100;
+    an.fftSize=4096; src.connect(hp); hp.connect(lp); lp.connect(an);
     const buf=new Float32Array(an.fftSize);
     $('go').textContent='Stop'; $('go').classList.add('on');
     $('status').textContent='Listening… pluck a string'; $('status').style.color='';
@@ -200,8 +224,8 @@ async function start(){
       an.getFloatTimeDomainData(buf);
       const hz=detect(buf,c.sampleRate);
       $('lvl').style.width=pct(level)+'%';
-      if(hz>60&&hz<1400){show(hz);lastHeard=performance.now();}
-      else if(performance.now()-lastHeard>1500){smooth=null;$('status').textContent='Listening… pluck a string';$('status').style.color='';}
+      if(hz>60&&hz<1000){show(steady(hz));lastHeard=performance.now();}
+      else if(performance.now()-lastHeard>3000){smooth=null;hist=[];$('status').textContent='Listening… pluck a string';$('status').style.color='';}
       raf=requestAnimationFrame(loop);
     };
     loop();
